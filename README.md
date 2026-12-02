@@ -1,156 +1,70 @@
 # YouTube Daily Recap
 
-A Python script that automatically fetches videos uploaded yesterday from a list of YouTube channels and sends a beautiful HTML email digest.
-
-<img src="YT_Project_Share.png">
-
----
-
-## 📋 Table of Contents
-
-- [Overview](#overview)
-- [Features](#features)
-- [Prerequisites](#prerequisites)
-- [Installation](#installation)
-- [Configuration](#configuration)
-- [Customization](#customization)
-- [Troubleshooting](#troubleshooting)
-- [License](#license)
-
----
+Automated daily digest script that fetches videos uploaded yesterday from a configured list of YouTube channels and sends an HTML and plain-text email summary.
 
 ## Overview
 
-**YouTube Daily Recap** is a Python automation tool that:
-- Reads a list of YouTube channel IDs from `channels.txt`.
-- Fetches all videos uploaded by those channels on the **previous day**.
-- Compiles them into a clean, responsive HTML email.
-- Sends the email via Gmail’s SMTP server (or any SMTP provider).
+`yt_recap_bot` reads YouTube channel IDs from `channels.txt`, queries the YouTube Data API v3 for uploads matching yesterday's date in `America/Sao_Paulo` (BRT), filters out YouTube Shorts and per-channel duplicate titles, embeds video thumbnails inline via MIME CID, and sends the digest via SMTP.
 
-This is perfect for content curators, marketers, or anyone who wants a daily digest of new videos from their favorite creators.
+## Key Capabilities
 
----
-
-## Features
-
-✅ **Automated daily run** – schedule with cron or Task Scheduler.  
-✅ **YouTube Data API v3** – fetches channel uploads efficiently.  
-✅ **Duplicate prevention** – ignores repeated video IDs and duplicate titles.
-✅ **Shorts filtering** – excludes videos marked with `#short` or `#shorts` in the title or description.
-✅ **Rich HTML email** – includes thumbnails, titles, channel names, and “Watch Video” buttons.  
-✅ **Plain text fallback** – for email clients that don’t support HTML.  
-✅ **Environment variables** – secure storage for API keys and credentials.  
-✅ **Error handling** – gracefully handles missing channels or API errors.
-
----
+- **Timezone-Normalized Filtering**: Converts YouTube UTC `publishedAt` timestamps to `America/Sao_Paulo` (or any configured `TIMEZONE`) before matching the target date.
+- **Multi-Slot GitHub Actions Schedule**: Runs across four staggered off-peak UTC slots (`04:17`, `07:23`, `10:37`, `13:43 UTC`) and tracks the last processed date in `.last_sent_date` to prevent duplicate emails while keeping the workflow active.
+- **Shorts & Duplicate Filtering**: Excludes Shorts via `#shorts` hashtag detection and `/shorts/{id}` redirect verification, and deduplicates repeated titles per channel.
+- **Obsidian Connected-Perimeter Email**: Renders a unified dark-mode console layout with `1px` hairline dividers, `0px` internal corner radii, tabular monospace dates/counts, inline CID thumbnails, and a plain-text fallback.
 
 ## Prerequisites
 
-Before you begin, ensure you have the following:
+- Python 3.10+
+- A Google Cloud Project with **YouTube Data API v3** enabled and an API key
+- An SMTP account (for Gmail, a 16-character App Password with 2-Step Verification enabled)
 
-- **Python 3.9+** installed on your system.
-- A **Google Cloud Project** with the **YouTube Data API v3** enabled and an **API key**.
-- A **Gmail account** (or any SMTP provider) with an **App Password** (Note: Google discontinued "Less secure apps" access; an App Password generated with 2-Step Verification is required for Gmail SMTP).
+## Local Setup
 
----
-
-## Installation
-
-1. **Clone this repository:**
-   ```bash
-   git clone https://github.com/JefferH-PC/yt_recap_bot.git
-   cd yt_recap_bot
-   ```
-2. **Create and activate a virtual environment:**
-   ```bash
-   python -m venv .venv
-   # On Linux/macOS:
-   source .venv/bin/activate
-   # On Windows:
-   .venv\Scripts\activate
-   ```
-3. **Install required dependencies:**
-   ```bash
-   pip install -r requirements.txt
-   ```
-4. **Update `channels.txt` with the channels you want.** (Supports `#` comments and empty lines).
-5. **Set up environment variables:**
-   Copy `.env.example` to `.env` and fill in your credentials.
-
----
-
-## Configuration
-
-### 1. YouTube API Key
-- Go to [Google Cloud Console](https://console.cloud.google.com/).
-- Create a new project (or select an existing one).
-- Enable **YouTube Data API v3**.
-- Create an **API key** under Credentials and optionally restrict it to the YouTube API.
-- Copy the key.
-
-### 2. Email Credentials
-- For Gmail: Enable **2-Step Verification** on your Google Account, then generate an **App Password** (under Security > 2-Step Verification > App Passwords).
-- Use this 16-character App Password as your `EMAIL_PASS`.
-
-### 3. Environment Variables
-Set the following environment variables in your shell, CI runner secrets, or a local `.env` file:
-
-| Variable           | Description                                                                              | Default            |
-|--------------------|------------------------------------------------------------------------------------------|--------------------|
-| `YOUTUBE_API_KEY`  | Your YouTube Data API v3 key. *(Required)*                                               | —                  |
-| `EMAIL_USER`       | The sender email address. *(Required)*                                                   | —                  |
-| `EMAIL_PASS`       | The sender email password or App Password. *(Required)*                                  | —                  |
-| `RECIPIENT_EMAIL`  | The recipient email address. *(Defaults to the same as `EMAIL_USER` if not specified)*   | `EMAIL_USER`       |
-| `SMTP_HOST`        | SMTP host server. *(Optional)*                                                           | `smtp.gmail.com`   |
-| `SMTP_PORT`        | SMTP SSL port. *(Optional)*                                                              | `465`              |
-| `TIMEZONE`         | Timezone name for calculating "yesterday" (e.g. `UTC`, `America/Sao_Paulo`). *(Optional)* | `UTC`              |
-| `SEND_EMPTY_EMAIL` | Whether to send an email when 0 videos were uploaded yesterday (`true`/`false`).         | `false`            |
-| `CHANNELS_FILE`    | Custom path to channels list file. *(Optional)*                                          | `channels.txt`     |
-
----
-
-## Customization
-
-### Email Subject & Content
-- To change the email subject, modify the `msg['Subject']` line in `send_email()`.
-- The HTML email template is embedded in `send_email()`. You can customize styles, colors, or fonts.
-- Dynamic values (titles, channel names, URLs) are securely HTML-escaped.
-- A full plain-text fallback summary is included for notification previews and text-only email clients.
-
-### Time Zone
-The script defaults to `UTC`. To align with your local time, set the `TIMEZONE` environment variable (e.g. `TIMEZONE=America/New_York` or `TIMEZONE=America/Sao_Paulo`).
-
-### Add More Channels Dynamically
-Edit `channels.txt` at any time; the script reads it fresh on each run. You can organize your list with `#` comments and sections.
-
----
-
-## Troubleshooting
-
-| Issue | Possible Solution |
-|-------|-------------------|
-| **`Missing required environment variables`** | Ensure `YOUTUBE_API_KEY`, `EMAIL_USER`, and `EMAIL_PASS` are defined in your environment or `.env`. |
-| **`channels.txt not found`** | Ensure `channels.txt` is located in the project directory or set `CHANNELS_FILE` to its absolute path. |
-| **No videos found** | Verify that channels posted regular videos (non-Shorts) yesterday. The script checks `UTC` dates by default. |
-| **`SMTPAuthenticationError`** | For Gmail, ensure you are using an **App Password** (not your standard Google account password). Verify 2-Step Verification is active. |
-| **Rate limiting / Quota** | The script batches channel requests (50 per API call) to preserve your daily 10,000 unit quota. |
-
-Run the script from the terminal to see structured logs and status updates:
 ```bash
-python main.py
+git clone https://github.com/JefferH-PC/yt_recap_bot.git
+cd yt_recap_bot
+
+python -m venv .venv
+# Windows (PowerShell):
+.\.venv\Scripts\Activate.ps1
+# Linux / macOS:
+source .venv/bin/activate
+
+pip install -r requirements.txt
 ```
 
----
+Copy `.env.example` to `.env` and configure your credentials, then update `channels.txt` with one channel ID per line (`#` comments supported).
 
-## License
+## Environment Variables
 
-**You are free to:**
-- Use, copy, modify or merge. 
-- Use it in commercial projects.
-- Do so with **no royalty or fee**.
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `YOUTUBE_API_KEY` | Yes | - | YouTube Data API v3 key |
+| `EMAIL_USER` | Yes | - | Sender email address |
+| `EMAIL_PASS` | Yes | - | Email password or App Password |
+| `RECIPIENT_EMAIL` | No | `EMAIL_USER` | Recipient email address |
+| `SMTP_HOST` | No | `smtp.gmail.com` | SMTP server host |
+| `SMTP_PORT` | No | `465` | SMTP port (`465` SSL or `587` STARTTLS) |
+| `TIMEZONE` | No | `America/Sao_Paulo` | IANA timezone used to evaluate yesterday's date |
+| `TARGET_DATE` | No | Yesterday | Override date (`YYYY-MM-DD`, `DD.MM.YYYY`, or `DD/MM/YYYY`) |
+| `STATE_FILE` | No | `.last_sent_date` | Path to state file used to prevent duplicate scheduled sends |
+| `FORCE_SEND` | No | `false` | Set to `true` to bypass `.last_sent_date` deduplication |
+| `SEND_EMPTY_EMAIL` | No | `false` | Send an email even when 0 videos are found |
+| `CHANNELS_FILE` | No | `channels.txt` | Path to channel ID list |
 
-**However:**
-- **No warranty** – the software is provided "as is", without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose, and noninfringement.
-- **No liability** – in no event shall the authors or copyright holders be liable for any claim, damages, or other liability arising from the software.
+## Running Tests
 
-In short, you can do almost anything with this code, but you use it at your own risk.
+```bash
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+## GitHub Actions Automation
+
+The workflow in `.github/workflows/daily_digest.yml` runs on four staggered daily retry slots (`04:17`, `07:23`, `10:37`, `13:43 UTC`) and supports manual runs via `workflow_dispatch` with optional `target_date` and `force_send` inputs.
+
+Required repository secrets under **Settings > Secrets and variables > Actions**:
+- `YOUTUBE_API_KEY`
+- `EMAIL_USER`
+- `EMAIL_PASS`
+- *(Optional)* `RECIPIENT_EMAIL`

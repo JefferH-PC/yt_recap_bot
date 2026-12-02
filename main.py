@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 # Base directory for resolving relative file paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CHANNELS_FILE = os.getenv('CHANNELS_FILE', os.path.join(BASE_DIR, 'channels.txt'))
+STATE_FILE = os.getenv('STATE_FILE', os.path.join(BASE_DIR, '.last_sent_date'))
 
 # Credentials and Email Configuration
 API_KEY = os.getenv('YOUTUBE_API_KEY')
@@ -36,7 +37,8 @@ RECIPIENT_EMAIL = os.getenv('RECIPIENT_EMAIL') or EMAIL_USER
 SMTP_HOST = os.getenv('SMTP_HOST', 'smtp.gmail.com')
 SMTP_PORT = int(os.getenv('SMTP_PORT', '465'))
 SEND_EMPTY_EMAIL = os.getenv('SEND_EMPTY_EMAIL', 'false').lower() in ('1', 'true', 'yes')
-TIMEZONE_STR = os.getenv('TIMEZONE', 'UTC')
+FORCE_SEND = os.getenv('FORCE_SEND', 'false').lower() in ('1', 'true', 'yes')
+TIMEZONE_STR = os.getenv('TIMEZONE', 'America/Sao_Paulo')
 
 
 def validate_environment():
@@ -58,24 +60,78 @@ def validate_environment():
     return True
 
 
-def get_date_bounds():
+def get_timezone(tz_name=None):
     """
-    Determines yesterday's date based on the configured timezone (defaults to UTC).
+    Resolves the configured timezone (defaults to America/Sao_Paulo).
+    Falls back cleanly if system tzdata is unavailable on Windows runners.
     """
-    tz = None
-    if TIMEZONE_STR and TIMEZONE_STR.upper() not in ('UTC', 'Z'):
-        try:
-            from zoneinfo import ZoneInfo
-            tz = ZoneInfo(TIMEZONE_STR)
-        except Exception as e:
-            logger.warning(f"Could not load timezone '{TIMEZONE_STR}': {e}. Defaulting to UTC.")
-            tz = datetime.timezone.utc
-    else:
-        tz = datetime.timezone.utc
+    name = (tz_name if tz_name is not None else TIMEZONE_STR) or 'America/Sao_Paulo'
+    if name.upper() in ('UTC', 'Z'):
+        return datetime.timezone.utc
 
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception as e:
+        if 'sao_paulo' in name.lower():
+            return datetime.timezone(datetime.timedelta(hours=-3))
+        logger.warning(f"Could not load timezone '{name}': {e}. Defaulting to UTC.")
+        return datetime.timezone.utc
+
+
+def get_date_bounds(target_date_override=None):
+    """
+    Determines the target date for the digest (defaults to yesterday in the configured timezone).
+    Supports overriding via parameter or TARGET_DATE env var (YYYY-MM-DD, DD.MM.YYYY, DD/MM/YYYY).
+    """
+    custom_target = (
+        target_date_override
+        if target_date_override is not None
+        else os.getenv('TARGET_DATE', '')
+    ).strip()
+
+    if custom_target:
+        for fmt in ('%Y-%m-%d', '%d.%m.%Y', '%d/%m/%Y'):
+            try:
+                return datetime.datetime.strptime(custom_target, fmt).date()
+            except ValueError:
+                continue
+        logger.warning(f"Invalid TARGET_DATE format '{custom_target}'. Defaulting to yesterday.")
+
+    tz = get_timezone()
     now = datetime.datetime.now(tz)
-    yesterday_date = (now - datetime.timedelta(days=1)).date()
-    return yesterday_date
+    return (now - datetime.timedelta(days=1)).date()
+
+
+def has_already_sent(target_date, state_file=STATE_FILE):
+    """
+    Checks whether a digest has already been recorded for target_date.
+    """
+    if not state_file or not os.path.exists(state_file):
+        return False
+
+    try:
+        with open(state_file, 'r', encoding='utf-8') as f:
+            recorded = f.read().strip()
+        return recorded == target_date.isoformat()
+    except OSError as e:
+        logger.warning(f"Could not read state file '{state_file}': {e}")
+        return False
+
+
+def record_sent_date(target_date, state_file=STATE_FILE):
+    """
+    Persists target_date (YYYY-MM-DD) to state_file after successful processing.
+    """
+    if not state_file:
+        return
+
+    parent = os.path.dirname(os.path.abspath(state_file))
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, exist_ok=True)
+
+    with open(state_file, 'w', encoding='utf-8') as f:
+        f.write(f"{target_date.isoformat()}\n")
 
 
 def load_channel_ids(filepath=CHANNELS_FILE):
@@ -146,10 +202,10 @@ def is_short_video(title, description='', video_id=None):
     return False
 
 
-def fetch_videos():
+def fetch_videos(target_date=None):
     """
-    Queries the YouTube Data API to fetch non-Short videos uploaded on yesterday's date
-    for all channels listed in the channels file.
+    Queries the YouTube Data API to fetch non-Short videos uploaded on target_date
+    (converted to the configured timezone) for all channels listed in channels.txt.
     """
     channels_ids = load_channel_ids()
     if not channels_ids:
@@ -161,7 +217,8 @@ def fetch_videos():
         logger.error(f"Failed to initialize YouTube API client: {e}")
         return []
 
-    yesterday_date = get_date_bounds()
+    tz = get_timezone()
+    yesterday_date = target_date or get_date_bounds()
     logger.info(f"Target date for recap: {yesterday_date} ({TIMEZONE_STR})")
 
     # Step 1: Batch-query channel uploads playlist IDs (up to 50 channels per request)
@@ -222,9 +279,12 @@ def fetch_videos():
                     continue
 
                 try:
-                    published_at_dt = datetime.datetime.fromisoformat(
+                    published_dt = datetime.datetime.fromisoformat(
                         published_at_str.replace('Z', '+00:00')
-                    ).date()
+                    )
+                    if published_dt.tzinfo is None:
+                        published_dt = published_dt.replace(tzinfo=datetime.timezone.utc)
+                    published_at_dt = published_dt.astimezone(tz).date()
                 except Exception:
                     continue
 
@@ -263,9 +323,8 @@ def fetch_videos():
 
                 elif published_at_dt > yesterday_date:
                     all_items_older = False
-                # If published_at_dt < yesterday_date, it leaves all_items_older as True for this item
 
-            # Only stop paginating when all items on this page are strictly older than yesterday
+            # Only stop paginating when all items on this page are strictly older than target_date
             if all_items_older and not page_has_yesterday:
                 should_stop_channel = True
                 break
@@ -300,100 +359,135 @@ def fetch_videos():
     return all_videos
 
 
-def send_email(videos):
+def download_inline_thumbnails(videos):
     """
-    Compiles and sends the HTML and plain-text email digest to RECIPIENT_EMAIL.
+    Downloads video thumbnails for inline MIME CID embedding to prevent broken external images.
     """
-    count = len(videos)
-    date_display = get_date_bounds().strftime('%d.%m.%Y')
-
-    msg = EmailMessage()
-    msg['Subject'] = f"YouTube Recap - {date_display}"
-    msg['From'] = EMAIL_USER
-    msg['To'] = RECIPIENT_EMAIL
-
-    videos.sort(key=lambda x: x['publishedAt'], reverse=True)
-
-    # 1. Download thumbnails for inline embedding (bypasses email client proxy & ad-blocker blocks)
     cid_map = {}
     for i, v in enumerate(videos):
         cid = f"thumb_{i}"
         thumb_url = v.get('thumb', '').replace('http://', 'https://')
-        if thumb_url:
-            try:
-                req = Request(thumb_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
-                with urlopen(req, timeout=5) as resp:
-                    if resp.status == 200:
-                        img_bytes = resp.read()
-                        content_type = resp.headers.get_content_type()
-                        subtype = 'jpeg' if ('jpeg' in content_type or 'jpg' in content_type) else 'png'
-                        cid_map[v['url']] = (cid, img_bytes, subtype)
-            except Exception as e:
-                logger.debug(f"Could not download thumbnail for inline embedding ({thumb_url}): {e}")
-                if hasattr(e, 'close'):
-                    try:
-                        e.close()
-                    except Exception:
-                        pass
+        if not thumb_url:
+            continue
 
-    # 2. Plain text fallback with full details
+        try:
+            req = Request(thumb_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
+            with urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    img_bytes = resp.read()
+                    content_type = resp.headers.get_content_type()
+                    subtype = 'jpeg' if ('jpeg' in content_type or 'jpg' in content_type) else 'png'
+                    cid_map[v['url']] = (cid, img_bytes, subtype)
+        except Exception as e:
+            logger.debug(f"Could not download thumbnail for inline embedding ({thumb_url}): {e}")
+            if hasattr(e, 'close'):
+                try:
+                    e.close()
+                except Exception:
+                    pass
+    return cid_map
+
+
+def build_email_message(videos, target_date=None, cid_map=None):
+    """
+    Builds a multipart EmailMessage using the Obsidian Dark Connected-Perimeter layout.
+    """
+    resolved_date = target_date or get_date_bounds()
+    date_display = resolved_date.strftime('%d.%m.%Y')
+    videos_sorted = sorted(videos, key=lambda x: x['publishedAt'], reverse=True)
+    count = len(videos_sorted)
+    cid_map = cid_map or {}
+
+    msg = EmailMessage()
+    msg['Subject'] = f"YouTube Daily Recap | {date_display}"
+    msg['From'] = EMAIL_USER or ''
+    msg['To'] = RECIPIENT_EMAIL or EMAIL_USER or ''
+
+    # Plain-text fallback
     plain_lines = [
-        f"YouTube Daily Recap - {date_display}",
-        f"{count} video(s) found from {date_display}.\n"
+        f"YouTube Daily Recap | {date_display}",
+        f"{count} video(s) published on {date_display}",
+        "-" * 48,
+        "",
     ]
-    for v in videos:
-        plain_lines.append(f"• {v['title']} ({v['channel']})")
-        plain_lines.append(f"  {v['url']}\n")
-    plain_content = "\n".join(plain_lines)
-    msg.set_content(plain_content)
+    for v in videos_sorted:
+        plain_lines.append(f"- {v['title']} ({v['channel']})")
+        plain_lines.append(f"  {v['url']}")
+        plain_lines.append("")
+    plain_lines.append(f"Timezone: {TIMEZONE_STR}")
+    msg.set_content("\n".join(plain_lines))
 
-    # 3. Rich HTML email template
-    html_content = f"""<!DOCTYPE html>
-<html lang="en">
-<body style="margin: 0; padding: 0; background-color: #f4f4f4; font-family: Arial, sans-serif;">
-    <table border="0" cellpadding="0" cellspacing="0" width="100%">
-        <tr>
-            <td align="center" style="padding: 20px 0;">
-                <table border="0" cellpadding="0" cellspacing="0" width="600" style="background-color: #ffffff; border-radius: 8px; border: 1px solid #dee2e6;">
-                    <tr>
-                        <td align="center" style="background-color: #343a40; padding: 30px 20px; border-bottom: 4px solid #28a745;">
-                            <h1 style="color: #ffffff; margin: 0; font-size: 24px;">YouTube Daily Recap</h1>
-                        </td>
-                    </tr>
-                    <tr>
-                        <td style="padding: 30px 20px;">
-                            <p style="font-size: 18px; color: #343a40; margin: 0;">
-                                <strong>{count}</strong> video(s) found from {date_display}.
-                            </p>
-                            <hr style="border: 0; border-top: 1px solid #eee; margin: 20px 0;">
-"""
-
-    for v in videos:
+    # Connected video rows (0px internal border-radius, shared 1px hairline borders)
+    rows_html = []
+    for v in videos_sorted:
         safe_title = html.escape(v['title'])
         safe_channel = html.escape(v['channel'])
         safe_url = html.escape(v['url'])
-        # Use CID inline reference if downloaded, else fallback to safe external HTTPS URL
+
         if v['url'] in cid_map:
             img_src = f"cid:{cid_map[v['url']][0]}"
         else:
-            img_src = html.escape(v['thumb'].replace('http://', 'https://'))
+            img_src = html.escape(v.get('thumb', '').replace('http://', 'https://'))
 
-        html_content += f"""
-                            <table border="0" cellpadding="0" cellspacing="0" width="100%" style="margin-bottom: 25px; border-bottom: 1px solid #eee; padding-bottom: 20px;">
+        rows_html.append(f"""
+                        <tr>
+                            <td style="background-color: #0f141c; border-left: 1px solid #1e293b; border-right: 1px solid #1e293b; border-bottom: 1px solid #1e293b; border-radius: 0; padding: 0;">
+                                <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">
+                                    <tr>
+                                        <td width="160" valign="middle" style="width: 160px; background-color: #090c10; border-right: 1px solid #1e293b; border-radius: 0; padding: 0;">
+                                            <a href="{safe_url}" target="_blank" style="display: block; text-decoration: none;"><img src="{img_src}" width="160" style="display: block; width: 160px; max-width: 160px; height: auto; border: 0; border-radius: 0;" alt="Thumbnail"></a>
+                                        </td>
+                                        <td valign="middle" style="padding: 14px 18px; border-radius: 0;">
+                                            <div style="color: #10b981; font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace; font-size: 11px; font-weight: 600; letter-spacing: 0.4px; text-transform: uppercase; margin-bottom: 4px;">{safe_channel}</div>
+                                            <div style="font-size: 15px; font-weight: 600; color: #f8fafc; line-height: 1.4; margin: 0 0 12px 0;"><a href="{safe_url}" target="_blank" style="color: #f8fafc; text-decoration: none;">{safe_title}</a></div>
+                                            <a href="{safe_url}" target="_blank" style="display: inline-block; padding: 5px 10px; background-color: #151c27; color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); text-decoration: none; border-radius: 4px; font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace; font-size: 11px; font-weight: 600; letter-spacing: 0.3px;">WATCH VIDEO &rarr;</a>
+                                        </td>
+                                    </tr>
+                                </table>
+                            </td>
+                        </tr>""")
+
+    if not rows_html:
+        rows_html.append(f"""
+                        <tr>
+                            <td style="background-color: #0f141c; border-left: 1px solid #1e293b; border-right: 1px solid #1e293b; border-bottom: 1px solid #1e293b; border-radius: 0; padding: 24px 22px; color: #94a3b8; font-size: 13px; text-align: center;">
+                                No new videos published on {date_display}.
+                            </td>
+                        </tr>""")
+
+    safe_tz = html.escape(TIMEZONE_STR)
+    html_content = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; background-color: #090c10; color: #f8fafc; font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="background-color: #090c10;">
+        <tr>
+            <td align="center" style="padding: 32px 12px;">
+                <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="640" style="max-width: 640px; width: 100%; border-collapse: separate; border-spacing: 0; margin: 0 auto;">
+                    <tr>
+                        <td style="background-color: #0f141c; border: 1px solid #1e293b; border-radius: 12px 12px 0 0; padding: 18px 22px;">
+                            <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">
                                 <tr>
-                                    <td width="200" valign="top">
-                                        <a href="{safe_url}"><img src="{img_src}" width="180" style="display: block; border-radius: 6px; border: 1px solid #ddd; max-width: 100%; height: auto;" alt="Thumbnail"></a>
-                                    </td>
-                                    <td valign="top" style="padding-left: 15px;">
-                                        <div style="color: #28a745; font-size: 11px; font-weight: bold; text-transform: uppercase;">{safe_channel}</div>
-                                        <div style="font-size: 16px; font-weight: 600; color: #343a40; margin: 5px 0;">{safe_title}</div>
-                                        <a href="{safe_url}" style="display: inline-block; padding: 7px 14px; background-color: #28a745; color: #ffffff; text-decoration: none; border-radius: 4px; font-size: 12px; font-weight: bold;">Watch Video</a>
+                                    <td align="left" valign="middle" style="color: #f8fafc; font-size: 15px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase;">YOUTUBE DAILY RECAP</td>
+                                    <td align="right" valign="middle">
+                                        <span style="display: inline-block; background-color: rgba(16, 185, 129, 0.10); border: 1px solid rgba(16, 185, 129, 0.28); border-radius: 4px; color: #34d399; font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace; font-size: 11px; font-weight: 600; padding: 3px 8px; font-variant-numeric: tabular-nums;">{date_display}</span>
                                     </td>
                                 </tr>
                             </table>
-"""
-
-    html_content += """
+                        </td>
+                    </tr>
+                    <tr>
+                        <td style="background-color: #11161f; border-left: 1px solid #1e293b; border-right: 1px solid #1e293b; border-bottom: 1px solid #1e293b; border-radius: 0; padding: 10px 22px; color: #94a3b8; font-size: 12px; font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace; font-variant-numeric: tabular-nums;">
+                            <strong style="color: #f8fafc;">{count}</strong> video(s) published on {date_display}
+                        </td>
+                    </tr>
+                    {''.join(rows_html)}
+                    <tr>
+                        <td style="background-color: #11161f; border-left: 1px solid #1e293b; border-right: 1px solid #1e293b; border-bottom: 1px solid #1e293b; border-radius: 0 0 12px 12px; padding: 10px 22px; color: #64748b; font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace; font-size: 11px; font-variant-numeric: tabular-nums;">
+                            YouTube Daily Recap &bull; {date_display} &bull; {safe_tz}
                         </td>
                     </tr>
                 </table>
@@ -412,23 +506,62 @@ def send_email(videos):
         for cid, img_bytes, subtype in cid_map.values():
             html_part.add_related(img_bytes, 'image', subtype, cid=f"<{cid}>")
 
+    return msg
+
+
+def send_email(videos, target_date=None):
+    """
+    Compiles and sends the HTML and plain-text email digest to RECIPIENT_EMAIL.
+    """
+    resolved_date = target_date or get_date_bounds()
+    videos_sorted = sorted(videos, key=lambda x: x['publishedAt'], reverse=True)
+    cid_map = download_inline_thumbnails(videos_sorted)
+    msg = build_email_message(videos_sorted, target_date=resolved_date, cid_map=cid_map)
+    recipient = RECIPIENT_EMAIL or EMAIL_USER
+    count = len(videos_sorted)
+
     try:
-        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as server:
-            server.login(EMAIL_USER, EMAIL_PASS)
-            server.send_message(msg)
-        logger.info(f"Recap email successfully sent to {RECIPIENT_EMAIL} with {count} video(s).")
+        if SMTP_PORT == 465:
+            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as server:
+                server.login(EMAIL_USER, EMAIL_PASS)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as server:
+                server.starttls()
+                server.login(EMAIL_USER, EMAIL_PASS)
+                server.send_message(msg)
+        logger.info(f"Recap email successfully sent to {recipient} with {count} video(s).")
     except Exception as e:
-        logger.error(f"Failed to send email via {SMTP_HOST}:{SMTP_PORT} to {RECIPIENT_EMAIL}: {e}")
+        logger.error(f"Failed to send email via {SMTP_HOST}:{SMTP_PORT} to {recipient}: {e}")
         raise
 
 
-if __name__ == '__main__':
+def main():
     if not validate_environment():
-        sys.exit(1)
+        return 1
 
-    videos_found = fetch_videos()
+    target_date = get_date_bounds()
+    force_env = os.getenv('FORCE_SEND')
+    force_send = (force_env.lower() in ('1', 'true', 'yes')) if force_env is not None else FORCE_SEND
+    state_file = os.getenv('STATE_FILE', STATE_FILE)
+
+    if not force_send and state_file and has_already_sent(target_date, state_file):
+        logger.info(f"Digest already sent for {target_date.isoformat()}. Skipping scheduled run.")
+        return 0
+
+    videos_found = fetch_videos(target_date=target_date)
 
     if not videos_found and not SEND_EMPTY_EMAIL:
-        logger.info(f"No videos found for yesterday. SEND_EMPTY_EMAIL is disabled; skipping email.")
-    else:
-        send_email(videos_found)
+        logger.info(f"No videos found for {target_date.isoformat()}. SEND_EMPTY_EMAIL is disabled; skipping email.")
+        if state_file:
+            record_sent_date(target_date, state_file)
+        return 0
+
+    send_email(videos_found, target_date=target_date)
+    if state_file:
+        record_sent_date(target_date, state_file)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
